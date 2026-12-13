@@ -12,12 +12,7 @@ import org.springframework.web.multipart.MultipartFile;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.sql.*;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -138,22 +133,10 @@ public class ImageController {
             @RequestParam(value = "type", required = false) String type) {
 
         try {
-            // Save the uploaded file temporarily
-            File tempFile = File.createTempFile("upload-", file.getOriginalFilename());
-            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                fos.write(file.getBytes());
-            }
-
-            // Try to detect MIME type from the multipart content-type first
+            // Detect the MIME type from the multipart content-type first
             String detectedMime = file.getContentType();
-            if (detectedMime == null || detectedMime.isBlank()) {
-                // fallback to probing the temp file
-                try {
-                    detectedMime = Files.probeContentType(tempFile.toPath());
-                } catch (IOException ignored) { }
-            }
 
-            // final fallback: infer from filename extension
+            // fallback: infer from filename extension
             if ((detectedMime == null || detectedMime.isBlank()) && file.getOriginalFilename() != null) {
                 String lower = file.getOriginalFilename().toLowerCase(Locale.ROOT);
                 if (lower.endsWith(".png")) detectedMime = "image/png";
@@ -166,12 +149,7 @@ public class ImageController {
 
             // If detected as image, treat it as image regardless of the provided 'type' param
             if (detectedMime != null && detectedMime.startsWith("image/")) {
-                String imageId = imageService.storeImage(tempFile.getAbsolutePath(), boxId);
-
-                // attempt to delete temp file
-                if (!tempFile.delete()) {
-                    System.out.println("Warning: Could not delete temporary file: " + tempFile.getAbsolutePath());
-                }
+                String imageId = imageService.storeImage(file.getBytes(), detectedMime, boxId);
 
                 JsonObject response = new JsonObject();
                 response.addProperty("message", "Image uploaded successfully");
@@ -211,24 +189,15 @@ public class ImageController {
     @GetMapping("/{imageId}")
     public ResponseEntity<byte[]> getImage(@PathVariable String imageId) {
         try {
-            String query = "SELECT image_data FROM images WHERE id = ?";
-            
-            try (PreparedStatement stmt = connection.prepareStatement(query)) {
-                stmt.setString(1, imageId);
-                
-                try (ResultSet rs = stmt.executeQuery()) {
-                    if (rs.next()) {
-                        byte[] imageData = rs.getBytes("image_data");
-                        return ResponseEntity.ok()
-                            .contentType(MediaType.IMAGE_JPEG)
-                            .body(imageData);
-                    } else {
-                        return ResponseEntity.notFound().build();
-                    }
-                }
+            Image image = imageService.getImageById(imageId);
+            if (image == null || image.getData() == null) {
+                return ResponseEntity.notFound().build();
             }
-            
-        } catch (SQLException e) {
+            return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(image.getContentType()))
+                .body(image.getData());
+        } catch (Exception e) {
+            System.err.println("Error loading image " + imageId + ": " + e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
     }
@@ -246,21 +215,15 @@ public class ImageController {
         try {
             System.out.println("Processing background image upload for box: " + boxId);
             
-            // Save the uploaded file temporarily
-            File tempFile = File.createTempFile("background-", file.getOriginalFilename());
-            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                fos.write(file.getBytes());
-                System.out.println("Temporary file created: " + tempFile.getAbsolutePath());
+            String contentType = file.getContentType();
+            if (contentType == null || !contentType.startsWith("image/")) {
+                JsonObject error = new JsonObject();
+                error.addProperty("error", "Background must be an image (png/jpg/gif).");
+                return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE).body(error.toString());
             }
             
             // Store as background image (not a tile)
-            imageService.storeBackgroundImage(tempFile.getAbsolutePath(), boxId);
-            System.out.println("Background image stored successfully for box: " + boxId);
-            
-            // Delete temp file
-            if (!tempFile.delete()) {
-                System.out.println("Warning: Could not delete temporary file: " + tempFile.getAbsolutePath());
-            }
+            imageService.storeBackgroundImage(file.getBytes(), contentType, boxId);
             
             JsonObject response = new JsonObject();
             response.addProperty("message", "Background image uploaded successfully");
@@ -293,7 +256,8 @@ public class ImageController {
             } else {
                 return ResponseEntity.notFound().build();
             }
-        } catch (SQLException e) {
+        } catch (SQLException | IOException e) {
+            System.err.println("Error loading background for box " + boxId + ": " + e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
     }
